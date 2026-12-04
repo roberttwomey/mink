@@ -8,9 +8,11 @@ Set up the way you would for streaming joints to a real Lite 6:
   - joint position limits from the model,
   - joint velocity limits (the Lite 6 tops out at 180 deg/s per joint),
   - a workspace box that clamps the target (the hard guarantee),
-  - collision avoidance between the forearm/wrist and the floor and base
-    (a backstop: it is linearized per closest point, so a target held below
-    the floor can still let a rotating mesh creep a little past it),
+  - joint5 limited to about +-92 deg, where the flange meets the forearm,
+  - collision avoidance between the arm links and the floor, and between
+    non-adjacent links (elbow, shoulder and wrist against the base, forearm
+    against the upper arm). It is a backstop: it is linearized per closest
+    point, so a target held in collision can let a mesh creep a little in,
   - a small posture task that keeps the solution near home and damps motion
     near singularities (the Lite 6 has 6 DOF, so there is no redundancy).
 The solved joint angles each tick are configuration.q[:6] (radians, joint1..6).
@@ -38,6 +40,8 @@ X_LIMITS = (-0.45, 0.45)
 Y_LIMITS = (-0.45, 0.45)
 Z_LIMITS = (0.08, 0.65)
 
+J5_LIMIT = 1.6  # rad (~92 deg); see load_model().
+
 
 @dataclass
 class Lite6IK:
@@ -50,7 +54,13 @@ class Lite6IK:
 
 
 def load_model() -> mujoco.MjModel:
-    return mujoco.MjModel.from_xml_path(_XML.as_posix())
+    model = mujoco.MjModel.from_xml_path(_XML.as_posix())
+    # The flange (link6) folds into the forearm (link4) once |joint5| passes about
+    # 92 deg; the model's +-124 deg range allows up to 23 mm of overlap. Their gap
+    # is only ~5 mm at any joint5, too tight for distance-based avoidance, and it
+    # depends on joint5 alone, so an exact joint limit is the right fix.
+    model.jnt_range[model.joint("joint5").id] = (-J5_LIMIT, J5_LIMIT)
+    return model
 
 
 def build_ik(model: mujoco.MjModel, max_joint_vel: float = MAX_JOINT_VEL) -> Lite6IK:
@@ -65,12 +75,21 @@ def build_ik(model: mujoco.MjModel, max_joint_vel: float = MAX_JOINT_VEL) -> Lit
     )
     posture_task = mink.PostureTask(model, cost=1e-2)
 
-    # Only the *_c geoms collide; the visual meshes have contype/conaffinity 0.
+    # Only the *_c geoms (convex hulls) collide; the visual meshes have
+    # contype/conaffinity 0. Adjacent links are never paired: they always touch.
+    upper_arm = ["link2_c", "link3_c"]
     forearm = ["link4_c", "link5_c", "link6_c"]
     base = ["link_base_c", "link1_c"]
-    collision_pairs = [
-        (forearm, ["floor"]),
-        (forearm, base),
+    # Pairs with room to spare at home get a 30 mm margin.
+    wide_pairs = [
+        (upper_arm + forearm, ["floor"]),
+        (["link3_c"], base),  # elbow dropped beside the base
+        (forearm, base),  # wrist/flange folded onto the base
+    ]
+    # Pairs that sit close together in normal poses get a 10 mm margin.
+    tight_pairs = [
+        (["link2_c"], ["link_base_c"]),  # shoulder swung down onto the base
+        (forearm, ["link2_c"]),  # elbow folded shut (joint3 near 300 deg)
     ]
 
     limits = [
@@ -78,10 +97,19 @@ def build_ik(model: mujoco.MjModel, max_joint_vel: float = MAX_JOINT_VEL) -> Lit
         mink.VelocityLimit(model, {name: max_joint_vel for name in JOINT_NAMES}),
         mink.CollisionAvoidanceLimit(
             model=model,
-            geom_pairs=collision_pairs,
+            geom_pairs=wide_pairs,
             gain=0.3,  # close at most 30% of the remaining gap per step
             minimum_distance_from_collisions=0.03,
             collision_detection_distance=0.1,
+        ),
+        # At home the elbow (link4-link2) and shoulder (link2-base) gaps are only
+        # 35 and 46 mm, so a 30 mm margin would stiffen ordinary motion.
+        mink.CollisionAvoidanceLimit(
+            model=model,
+            geom_pairs=tight_pairs,
+            gain=0.3,
+            minimum_distance_from_collisions=0.01,
+            collision_detection_distance=0.06,
         ),
     ]
     return Lite6IK(
