@@ -13,9 +13,11 @@ Set up the way you would for streaming joints to a real Lite 6:
     non-adjacent links (elbow, shoulder and wrist against the base, forearm
     against the upper arm). It is a backstop: it is linearized per closest
     point, so a target held in collision can let a mesh creep a little in,
-  - a small posture task that keeps the solution near home and damps motion
+  - a small posture task that keeps the solution near the start pose (UFACTORY's
+    Initial Position) and damps motion
     near singularities (the Lite 6 has 6 DOF, so there is no redundancy).
 The solved joint angles each tick are configuration.q[:6] (radians, joint1..6).
+arm_lite6_stream.py reuses build_ik() and clamp_target() to drive a real arm.
 """
 
 from dataclasses import dataclass
@@ -41,6 +43,11 @@ Y_LIMITS = (-0.45, 0.45)
 Z_LIMITS = (0.08, 0.65)
 
 J5_LIMIT = 1.6  # rad (~92 deg); see load_model().
+
+# UFACTORY's "Initial Position" for the Lite 6 (UFACTORY Studio): flange at
+# (0.2, 0, 0.2) m pointing straight down. Both Lite 6 examples start here.
+INITIAL_POSITION_DEG = (0.0, 9.9, 31.8, 0.0, 21.9, 0.0)
+INITIAL_POSITION = np.radians(INITIAL_POSITION_DEG)
 
 
 @dataclass
@@ -139,7 +146,7 @@ if __name__ == "__main__":
     ) as viewer:
         mujoco.mjv_defaultFreeCamera(model, viewer.cam)
 
-        ik.configuration.update_from_keyframe("home")
+        ik.configuration.update(INITIAL_POSITION)
         ik.posture_task.set_target(ik.configuration.q)
 
         # Start the target on the current end-effector pose.
