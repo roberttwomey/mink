@@ -22,12 +22,21 @@ the base. Faces are found with MediaPipe Face Landmarker (the successor of Face
 Mesh). The camera aims between the eyes, and the face's distance is estimated
 from the spacing of the outer eye corners (about EYE_WIDTH_M apart on an adult),
 using the landmarks' depth so a turned head does not look further away.
-The horizon stays level, so the USB cable is not wound up. If no face is seen for
-a moment the camera eases back to the look pose.
+The horizon stays level, so the USB cable is not wound up.
+
+When the face is lost, the arm first keeps following the face's last motion
+for LOST_HOLD_S, then stays where it is and sweeps the camera in a slow
+figure-eight (SEARCH_YAW_DEG side to side, SEARCH_PITCH_DEG up and down) around
+where the face was heading. If no face turns up within --search-time (default
+8 s) it eases back to the front and settles there.
 
 Each detected face is turned into a direction in the world using the camera
 pose at the moment the frame was captured, so camera latency does not make the
-arm overshoot. The gaze is limited to a cone around straight ahead.
+arm overshoot. To follow someone walking round the robot, joint1 turns the whole
+look pose (camera position and straight-ahead direction) to face them, up to
+--max-azimuth (default 150 deg) either side of the front, which keeps the camera
+cable from wrapping round the base. The gaze is limited to a cone around that
+direction.
 
 Smoothing: the face position is filtered with a One Euro filter (heavy smoothing
 when the face is still, light when it moves), and the IK loop follows the gaze
@@ -36,6 +45,9 @@ moves in smooth curves rather than 30 Hz steps.
 
 Keys: space pauses/resumes tracking; q or Esc quits (OpenCV window), or close the
 MuJoCo viewer window.
+Quitting (q, Esc, closing the viewer, or Ctrl-C) moves the arm back to the
+front-facing look pose at 20 deg/s; Ctrl-C again stops that move. After an error
+or a controller stop the arm stays where it is.
 
 Safety: everything in arm_lite6.py's IK (joint limits, joint5 limit, self- and
 floor-collision avoidance) plus the camera body as a collision cylinder, joint4
@@ -95,7 +107,9 @@ CAMERA_LATENCY = 0.08  # s, from exposure to cv2 read(); used to look up the pos
 
 LOOK_POSITION = np.array([0.33, 0.0, 0.32])  # flange position while tracking (m)
 LOOK_YAW_DEG = 0.0  # straight-ahead direction (0 = robot +x)
-YAW_LIMIT_DEG = 60.0  # gaze cone around straight ahead
+YAW_LIMIT_DEG = 60.0  # gaze cone around the look direction
+AZIMUTH_LIMIT_DEG = 150.0  # joint1 may turn the look pose this far either side (--max-azimuth)
+AZIMUTH_MIN_RADIUS = 0.15  # m; nearer the base axis than this, a face's bearing is not used
 PITCH_LIMITS_DEG = (-25.0, 40.0)  # down / up from horizontal
 EYE_WIDTH_M = 0.09  # outer eye corner to corner, adult, for the face's distance
 FOLLOW_DISTANCE = 0.5  # m, camera-to-face distance to keep (--distance)
@@ -107,7 +121,15 @@ FILTER_MIN_CUTOFF = 0.5  # Hz
 FILTER_BETA = 4.0  # Hz per (m/s)
 SPRING_HZ = 2.0  # natural frequency of the target spring; lower = smoother, more lag
 RETURN_SPEED_M = 0.05  # m/s when easing back to LOOK_POSITION
-LOST_AFTER_S = 1.5  # then ease back to straight ahead
+# Face lost: follow its last motion, then search around there, then go home.
+LOST_HOLD_S = 0.5  # s of following the face's last motion before searching
+PREDICT_S = 0.5  # s of that motion to extrapolate, at most
+PREDICT_MAX_SPEED = 0.5  # m/s, cap on the extrapolated face speed
+SEARCH_TIME_S = 8.0  # s of searching before easing back to the front (--search-time)
+SEARCH_YAW_DEG = 20.0  # figure-eight half-width, side to side
+SEARCH_PITCH_DEG = 8.0  # figure-eight half-height, up and down
+SEARCH_PERIOD_S = 5.0  # s per side-to-side sweep
+SEARCH_RAMP_S = 1.5  # s to grow the sweep to full size
 RETURN_SPEED_DEG = 15.0  # deg/s when easing back
 CAM_ROLL_DEG = 91.0  # measured with --calibrate on the Kiyo bracket (2026-12-04)
 CALIBRATION_YAW_DEG = 8.0
@@ -142,8 +164,18 @@ def gaze_from_yaw_pitch(yaw: float, pitch: float) -> np.ndarray:
     return np.array([np.cos(pitch) * np.cos(yaw), np.cos(pitch) * np.sin(yaw), np.sin(pitch)])
 
 
-def clamp_gaze(g: np.ndarray) -> np.ndarray:
-    yaw0 = np.radians(LOOK_YAW_DEG)
+def wrap_angle(a: float) -> float:
+    return (a + np.pi) % (2.0 * np.pi) - np.pi
+
+
+def look_position(azimuth: float) -> np.ndarray:
+    """LOOK_POSITION turned about the base axis by azimuth (rad)."""
+    return rot_z(np.degrees(azimuth)) @ LOOK_POSITION
+
+
+def clamp_gaze(g: np.ndarray, azimuth: float = 0.0) -> np.ndarray:
+    """Limit the gaze to the cone around the look direction turned by azimuth."""
+    yaw0 = np.radians(LOOK_YAW_DEG) + azimuth
     yaw = np.arctan2(g[1], g[0]) - yaw0
     yaw = (yaw + np.pi) % (2 * np.pi) - np.pi
     pitch = np.arctan2(g[2], np.hypot(g[0], g[1]))
@@ -219,18 +251,20 @@ def flange_target(
     )
 
 
-def follow_position(face: np.ndarray, distance: float, travel: float) -> np.ndarray:
+def follow_position(
+    face: np.ndarray, distance: float, travel: float, look: np.ndarray = LOOK_POSITION
+) -> np.ndarray:
     """Camera position that keeps `distance` from the face, on the line from the
-    face back towards LOOK_POSITION, limited to `travel` from LOOK_POSITION."""
-    u = face - LOOK_POSITION
+    face back towards `look`, limited to `travel` from `look`."""
+    u = face - look
     n = np.linalg.norm(u)
     if n < 1e-6:
-        return LOOK_POSITION.copy()
-    offset = face - distance * (u / n) - LOOK_POSITION
+        return look.copy()
+    offset = face - distance * (u / n) - look
     n_off = np.linalg.norm(offset)
     if n_off > travel:
         offset *= travel / n_off
-    return LOOK_POSITION + offset
+    return look + offset
 
 
 # ---------------------------------------------------------------- IK thread ---
@@ -253,6 +287,7 @@ class GazeIK(threading.Thread):
         self.spring_hz = spring_hz
         self.history = deque(maxlen=200)  # (time, q) for pose-at-capture lookups
         self.ready = False  # look pose reached; tracking may start
+        self.q_look = None  # joint angles at the look pose, once reached
         self.stop_event = threading.Event()
         self.error: Exception | None = None
         ik.configuration.update(q_start)
@@ -321,6 +356,7 @@ class GazeIK(threading.Thread):
                         # From now on the posture task holds the look pose, which
                         # keeps the arm from drifting while the gaze moves.
                         ik.posture_task.set_target(ik.configuration.q)
+                        self.q_look = q.copy()
                         self.ready = True
                 rate.sleep()
         except Exception as e:  # surface solver errors to the main thread
@@ -533,6 +569,25 @@ class MujocoDisplay:
 
 # --------------------------------------------------------------------- main ---
 
+STOP_QUIT = "quit from the display"
+STOP_CTRL_C = "Ctrl-C"
+
+
+def return_to_look_pose(arm, q_look: np.ndarray) -> None:
+    """Move (position mode, HOME_SPEED) back to the front-facing look pose.
+    Ctrl-C stops the move where it is."""
+    print(f"Returning to the front-facing look pose at {np.degrees(HOME_SPEED):.0f} deg/s "
+          "(Ctrl-C to stop) ...")
+    time.sleep(0.2)  # let the controller settle into position mode
+    try:
+        code = arm.set_servo_angle(angle=q_look.tolist(), speed=HOME_SPEED,
+                                   mvacc=HOME_ACC, wait=True, is_radian=True)
+        print("Back at the look pose." if code == 0 else
+              f"Return move failed with code {code}; the arm stays where it is.")
+    except KeyboardInterrupt:
+        arm.set_state(4)  # stop the move now
+        print("Return stopped; the arm stays where it is.")
+
 
 def parse_args():
     ap = argparse.ArgumentParser(
@@ -558,6 +613,13 @@ def parse_args():
     ap.add_argument("--yes", action="store_true", help="skip the confirmation prompt")
     ap.add_argument("--distance", type=float, default=FOLLOW_DISTANCE,
                     help=f"camera-to-face distance to keep, m (default {FOLLOW_DISTANCE})")
+    ap.add_argument("--search-time", type=float, default=SEARCH_TIME_S,
+                    help=f"after losing the face, how long to search for it before "
+                         f"easing back to the front, s (default {SEARCH_TIME_S:.0f})")
+    ap.add_argument("--max-azimuth", type=float, default=AZIMUTH_LIMIT_DEG,
+                    help=f"how far joint1 may turn to follow a face round the base, "
+                         f"deg either side of the front (default {AZIMUTH_LIMIT_DEG:.0f}; "
+                         f"0 = stay facing the front)")
     ap.add_argument("--travel", type=float, default=TRAVEL_RADIUS,
                     help=f"how far the camera may move to keep that distance, m "
                          f"(default {TRAVEL_RADIUS}; 0 = only turn)")
@@ -679,9 +741,13 @@ def main() -> None:
         R_cam_fixed = camera_from_gaze(straight)  # dry run: camera treated as fixed
         face_filter = OneEuroFilter(FILTER_MIN_CUTOFF, FILTER_BETA)
 
+        az_limit = np.radians(args.max_azimuth)
+
         def track(display) -> None:
+            azimuth = 0.0  # rad, how far joint1 has turned the look pose
             tracking = True
-            last_seen = 0.0
+            last_seen = -1e9
+            last_face = None  # (face position, face velocity, camera target) when last seen
             t_prev = time.monotonic()
             while not streamer.stop_event.is_set():
                 ok, frame = cap.read()
@@ -711,16 +777,56 @@ def main() -> None:
                         p_cam = fk_data.site_xpos[site].copy()
                     face_dist = focal * EYE_WIDTH_M / max(face.eye_px, 1.0)
                     # Face position in the world, then filtered.
+                    if t_cap - last_seen > LOST_HOLD_S:
+                        face_filter.reset()  # a new sighting: don't slew from the old one
                     face_w = face_filter(p_cam + face_dist * (R_wc @ ray), t_cap)
-                    target_pos = (follow_position(face_w, args.distance, args.travel)
-                                  if args.travel > 0 else LOOK_POSITION.copy())
+                    # Turn the look pose round the base to face the person.
+                    if np.hypot(face_w[0], face_w[1]) > AZIMUTH_MIN_RADIUS:
+                        bearing = np.arctan2(face_w[1], face_w[0])
+                        azimuth = float(np.clip(azimuth + wrap_angle(bearing - azimuth),
+                                                -az_limit, az_limit))
+                    look = look_position(azimuth)
+                    target_pos = (follow_position(face_w, args.distance, args.travel, look)
+                                  if args.travel > 0 else look)
                     aim = face_w - target_pos  # aim from where the camera is going
-                    gaze_ik.set_target(clamp_gaze(aim / np.linalg.norm(aim)), target_pos)
+                    gaze_ik.set_target(clamp_gaze(aim / np.linalg.norm(aim), azimuth),
+                                       target_pos)
                     last_seen = t_cap
+                    vel = face_filter.dx.copy()
+                    speed = np.linalg.norm(vel)
+                    if speed > PREDICT_MAX_SPEED:
+                        vel *= PREDICT_MAX_SPEED / speed
+                    last_face = (face_w.copy(), vel, target_pos.copy())
                     status = f"tracking, face ~{np.linalg.norm(face_w - p_cam):.2f} m"
-                elif gaze_ik.ready and (not tracking or t_cap - last_seen > LOST_AFTER_S):
+                elif (gaze_ik.ready and tracking and last_face is not None
+                      and t_cap - last_seen < LOST_HOLD_S + args.search_time):
+                    # Face lost: stay put and look where it was heading, then sweep
+                    # a figure-eight around that.
+                    t_lost = t_cap - last_seen
+                    face_p, face_v, cam_p = last_face
+                    aim = face_p + face_v * min(t_lost, PREDICT_S) - cam_p
+                    g = aim / np.linalg.norm(aim)
+                    t_search = t_lost - LOST_HOLD_S
+                    if t_search > 0:
+                        amp = min(1.0, t_search / SEARCH_RAMP_S)
+                        phase = 2.0 * np.pi * t_search / SEARCH_PERIOD_S
+                        yaw = (np.arctan2(g[1], g[0])
+                               + amp * np.radians(SEARCH_YAW_DEG) * np.sin(phase))
+                        pitch = (np.arctan2(g[2], np.hypot(g[0], g[1]))
+                                 + amp * np.radians(SEARCH_PITCH_DEG) * np.sin(2.0 * phase))
+                        g = gaze_from_yaw_pitch(yaw, pitch)
+                        status = f"face lost: searching {t_search:.0f}/{args.search_time:.0f} s"
+                    else:
+                        status = "face lost: holding"
+                    gaze_ik.set_target(clamp_gaze(g, azimuth), cam_p)
+                elif gaze_ik.ready:
                     face_filter.reset()
+                    last_face = None
+                    # Ease back to the front: in the turned look frame, gaze and
+                    # position return to the look pose while the frame turns back.
                     gaze, position = gaze_ik.get_target()
+                    to_frame = rot_z(-np.degrees(azimuth))
+                    gaze, position = to_frame @ gaze, to_frame @ position
                     ang = angle_between(gaze, straight)
                     step = np.radians(RETURN_SPEED_DEG) * dt
                     new_gaze = (slerp_dir(gaze, straight, min(1.0, step / ang))
@@ -730,10 +836,10 @@ def main() -> None:
                     step_m = RETURN_SPEED_M * dt
                     new_position = (LOOK_POSITION.copy() if n_back <= step_m
                                     else position + back * (step_m / n_back))
-                    gaze_ik.set_target(new_gaze, new_position)
-                    status = "paused" if not tracking else "no face: back to look pose"
-                elif gaze_ik.ready:
-                    status = "face lost: holding"
+                    azimuth -= float(np.clip(azimuth, -step, step))
+                    from_frame = rot_z(np.degrees(azimuth))
+                    gaze_ik.set_target(from_frame @ new_gaze, from_frame @ new_position)
+                    status = "paused" if not tracking else "no face: back to the front"
 
                 for f in faces:
                     col = (0, 255, 0) if f is face else (0, 160, 255)
@@ -745,15 +851,17 @@ def main() -> None:
                 g, position = gaze_ik.get_pose()
                 yaw = np.degrees(np.arctan2(g[1], g[0]))
                 pitch = np.degrees(np.arctan2(g[2], np.hypot(g[0], g[1])))
-                offset_cm = np.round((position - LOOK_POSITION) * 100).astype(int).tolist()
-                lines = [f"{status}   gaze yaw {yaw:+.0f} pitch {pitch:+.0f} deg   "
+                offset_cm = np.round((position - look_position(azimuth)) * 100
+                                     ).astype(int).tolist()
+                lines = [f"{status}   turn {np.degrees(azimuth):+.0f}  "
+                         f"gaze yaw {yaw:+.0f} pitch {pitch:+.0f} deg   "
                          f"offset {offset_cm} cm",
                          f"sent {streamer.sent}  held {streamer.held}"
                          + ("   DRY RUN" if args.dry_run else "")]
                 action = display.show(frame, lines, gaze_ik.q_at(time.monotonic()),
                                       face_w, p_cam, position)
                 if action == "quit":
-                    streamer.stop("quit from the display")
+                    streamer.stop(STOP_QUIT)
                 elif action == "pause":
                     tracking = not tracking
 
@@ -776,7 +884,7 @@ def main() -> None:
             print("IK error:", gaze_ik.error)
     except KeyboardInterrupt:
         if streamer:
-            streamer.stop("Ctrl-C")
+            streamer.stop(STOP_CTRL_C)
     finally:
         if gaze_ik:
             gaze_ik.stop_event.set()
@@ -785,9 +893,16 @@ def main() -> None:
             streamer.join(timeout=1.0)
             print(f"Stopped: {streamer.stop_reason}. Sent {streamer.sent} commands, "
                   f"held {streamer.held} ticks, max lag {streamer.max_lag * 1000:.1f} ms.")
+        # Only a quit the user asked for returns the arm. After a controller error,
+        # a stop (state 4) or an IK or camera failure it stays where it is.
+        go_back = (streamer is not None and streamer.stop_reason in (STOP_QUIT, STOP_CTRL_C)
+                   and gaze_ik is not None and gaze_ik.q_look is not None
+                   and not arm.error_code and arm.state != 4)
         try:
             arm.set_mode(0)  # back to position mode; arm stays where it is
             arm.set_state(0)
+            if go_back:
+                return_to_look_pose(arm, gaze_ik.q_look)
         finally:
             arm.disconnect()
             cap.release()
