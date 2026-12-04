@@ -15,7 +15,8 @@ Safety layers, in order:
   3. Sender clamps every command to the model's joint limits.
   4. Watchdog: if the IK stops updating (viewer stalls), the sender stops sending
      and the arm holds its last commanded position.
-  5. Any SDK error code, controller error or state 4 stops streaming.
+  5. Any SDK error code, controller error or state 4 stops streaming, and so
+     does a non-finite (NaN) joint target from the IK.
 On exit the arm is put back in position mode (mode 0); it is not moved home.
 """
 
@@ -125,8 +126,13 @@ class JointStreamer(threading.Thread):
         self.max_lag = 0.0
 
     def set_target(self, q) -> None:
+        q = np.array(q[: self.n], dtype=float)
+        if not np.all(np.isfinite(q)):
+            # Never forward NaN/inf to the arm; stop instead.
+            self.stop(f"non-finite joint target from the IK: {q.tolist()}")
+            return
         with self._lock:
-            self._target = np.array(q[: self.n], dtype=float)
+            self._target = q
             self._target_time = time.monotonic()
 
     def stop(self, reason: str) -> None:

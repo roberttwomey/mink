@@ -101,8 +101,12 @@ def build_ik(
 
 
 def clamp_target(T: mink.SE3) -> mink.SE3:
-    return T.clamp(
-        x_translation=X_LIMITS, y_translation=Y_LIMITS, z_translation=Z_LIMITS
+    # Clip the position only. (mink's SE3.clamp() round-trips the rotation through
+    # roll/pitch/yaw even with no rotation limits, which returns NaN when the tool
+    # points exactly horizontal, at pitch +-90 deg.)
+    lo, hi = np.array([X_LIMITS, Y_LIMITS, Z_LIMITS]).T
+    return mink.SE3.from_rotation_and_translation(
+        T.rotation(), np.clip(T.translation(), lo, hi)
     )
 
 
